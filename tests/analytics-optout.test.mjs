@@ -153,7 +153,7 @@ test('host application isolation: generic global is never written on the test pa
   const { runner, bridge } = controlPanelInit();
   assert.ok(!runner.includes('ENABLE_ANALYTICS'), 'test.ts must not use the generic global');
   assert.ok(!runner.includes('await page.evaluate('), 'no generic initialization on the application page');
-  assert.ok((runner.match(/await page\.addInitScript\(/g) || []).length, 1,
+  assert.equal((runner.match(/await page\.addInitScript\(/g) || []).length, 1,
     'only the test-builder UI init script may be registered on the application page');
 
   const host = { ENABLE_ANALYTICS: false, dataLayer: [{ host: true }] };
