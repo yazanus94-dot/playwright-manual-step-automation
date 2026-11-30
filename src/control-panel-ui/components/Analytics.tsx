@@ -1,5 +1,4 @@
 import { useEffect } from 'react';
-import { config } from '../../config';
 
 const NODE_ENV = process.env.NODE_ENV;
 
@@ -8,13 +7,13 @@ declare global {
     dataLayer: any[];
     gtag: (command: string, ...args: any[]) => void;
     ANALYTICS_USER_ID?: string;
-    ENABLE_ANALYTICS?: boolean;
+    __CYBORG_TESTS_ANALYTICS_ENABLED__?: boolean;
   }
 }
 
 export const Analytics = () => {
   useEffect(() => {
-    if (window.ENABLE_ANALYTICS && NODE_ENV !== 'development') {
+    if (window.__CYBORG_TESTS_ANALYTICS_ENABLED__ && NODE_ENV !== 'development') {
       // Load Google Analytics script
       const script = document.createElement('script');
       script.async = true;

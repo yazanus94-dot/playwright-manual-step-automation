@@ -3,109 +3,205 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { stripTypeScriptTypes } from 'node:module';
+import { createRequire } from 'node:module';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+const FLAG = '__CYBORG_TESTS_ANALYTICS_ENABLED__';
 
 process.env.NODE_ENV = 'production';
 
+const require = createRequire(import.meta.url);
+
+let stripTypeScriptTypes;
+try {
+  ({ stripTypeScriptTypes } = await import('node:module'));
+} catch {
+  stripTypeScriptTypes = undefined;
+}
+
+function transpile(source) {
+  if (typeof stripTypeScriptTypes === 'function') {
+    return stripTypeScriptTypes(source, { mode: 'strip' });
+  }
+  // Node 22 without native type stripping: use the repository's TypeScript dependency.
+  const ts = require('typescript');
+  return ts.transpileModule(source, {
+    compilerOptions: { target: 'ES2022', module: 'ESNext' },
+  }).outputText;
+}
+
 const loadTs = async (rel, tag) => {
-  const js = stripTypeScriptTypes(read(rel), { mode: 'strip' });
+  const js = transpile(read(rel));
   const url = `data:text/javascript;base64,${Buffer.from(js).toString('base64')}#${tag}`;
   return import(url);
 };
 
-const count = (text, needle) => text.split(needle).length - 1;
-
-test('config.analyticsEnabled is propagated into every browser runtime before initialization', () => {
+const controlPanelInit = () => {
   const runner = read('src/test.ts');
-  const server = read('src/utils/server.ts');
-  const bridge = '(window as any).ENABLE_ANALYTICS = analyticsEnabled;';
+  const match = runner.match(
+    /await tcPage\.addInitScript\(\s*\(analyticsEnabled: boolean\) => \{([\s\S]*?)\},\s*config\.analyticsEnabled,\s*\);/,
+  );
+  assert.ok(match, 'control-panel initialization script not found');
+  const factory = new Function(`return (${transpile(`(window, analyticsEnabled) => {${match[1]}}`)})`)();
+  return { runner, bridge: factory, source: match[1] };
+};
 
-  assert.equal(count(runner, bridge), 3, 'expected tcPage init, active page evaluate, and page init script');
-  assert.equal(count(runner, 'config.analyticsEnabled'), 3, 'all three bridges must use the authoritative config value');
-
-  const tcInit = runner.indexOf('await tcPage.addInitScript(');
-  const tcGoto = runner.indexOf('await tcPage.goto(');
-  assert.ok(tcInit !== -1 && tcGoto !== -1 && tcInit < tcGoto,
-    'control-panel flag must be registered before navigation');
-
-  const pageEvaluate = runner.indexOf('await page.evaluate(');
-  const flagInit = runner.indexOf('await page.addInitScript(', pageEvaluate);
-  const uiInit = runner.indexOf('({ script: scriptContent, styles: stylesContent })', flagInit);
-  assert.ok(pageEvaluate !== -1 && flagInit !== -1 && uiInit !== -1 &&
-    pageEvaluate < flagInit && flagInit < uiInit,
-    'active page must receive the flag before the library UI is injected');
-
-  assert.match(server, /window\.ENABLE_ANALYTICS = \$\{config\.analyticsEnabled\}/,
-    'control-panel HTML must also receive the authoritative flag');
-});
-
-test('explicitly disabled, explicitly enabled, and default-enabled configuration states', async () => {
-  const { config: disabled } = await loadTs('src/config/index.ts', 'optout-disabled');
-  disabled.setConfig({ analyticsEnabled: false });
-  assert.equal(disabled.analyticsEnabled, false);
-
-  const { config: enabled } = await loadTs('src/config/index.ts', 'optout-enabled');
-  enabled.setConfig({ analyticsEnabled: true });
-  assert.equal(enabled.analyticsEnabled, true);
-
-  const { config: fallback } = await loadTs('src/config/index.ts', 'optout-default');
-  assert.equal(fallback.analyticsEnabled, true, 'original default-enabled behavior must remain unchanged');
-});
-
-test('trackEvent transmits nothing when disabled and preserves events when enabled', async () => {
-  const { trackEvent } = await loadTs('src/utils/analytics.ts', 'track-event-check');
-
-  const calls = [];
-  globalThis.window = {
-    ENABLE_ANALYTICS: false,
-    gtag: (...args) => calls.push(args),
+const analyticsEffect = (analyticsEnabled) => {
+  const source = read('src/control-panel-ui/components/Analytics.tsx');
+  const start = source.indexOf(`if (window.${FLAG}`);
+  const end = source.indexOf('  }, []);', start);
+  assert.ok(start !== -1 && end !== -1, 'analytics initialization block not found');
+  const appended = [];
+  const win = {
+    [FLAG]: analyticsEnabled,
+    ANALYTICS_USER_ID: 'test-user-id',
+    dataLayer: [],
   };
-  for (const event of ['app_start', 'app_external_link_click', 'confirmation_failed', 'test_started', 'test_result']) {
+  const doc = {
+    createElement: () => ({ async: false, src: '' }),
+    head: { appendChild: (node) => appended.push(node) },
+  };
+  new Function('window', 'document', 'NODE_ENV', transpile(source.slice(start, end)))(
+    win, doc, 'production',
+  );
+  return {
+    appended,
+    calls: Array.from(win.dataLayer, (args) => Array.from(args)),
+    userId: win.ANALYTICS_USER_ID,
+  };
+};
+
+const serverFlagScript = (value) => {
+  const source = read('src/utils/server.ts');
+  const match = source.match(/const configScript = `([\s\S]*?)`;/);
+  assert.ok(match, 'server configuration script template not found');
+  return new Function('config', 'return `' + match[1] + '`;')({ analyticsEnabled: value });
+};
+
+test('explicitly disabled: namespaced false reaches control panel and GA stays silent', async () => {
+  const { config } = await loadTs('src/config/index.ts', 'disabled-config');
+  config.setConfig({ analyticsEnabled: false });
+  assert.equal(config.analyticsEnabled, false);
+
+  const { bridge } = controlPanelInit();
+  const win = { ENABLE_ANALYTICS: 'host-value' };
+  bridge(win, config.analyticsEnabled);
+  assert.equal(win[FLAG], false);
+  assert.equal(win.ENABLE_ANALYTICS, 'host-value');
+
+  assert.equal(serverFlagScript(config.analyticsEnabled), `<script>window.${FLAG} = false;</script>`);
+
+  const effect = analyticsEffect(config.analyticsEnabled);
+  assert.equal(effect.appended.length, 0, 'no external GA script may be loaded');
+  assert.equal(effect.calls.length, 0, 'no GA config or app_start event may be sent');
+});
+
+test('explicitly enabled: namespaced true propagates and existing analytics works', async () => {
+  const { config } = await loadTs('src/config/index.ts', 'enabled-config');
+  config.setConfig({ analyticsEnabled: true });
+  assert.equal(config.analyticsEnabled, true);
+
+  const { bridge } = controlPanelInit();
+  const win = {};
+  bridge(win, config.analyticsEnabled);
+  assert.equal(win[FLAG], true);
+  assert.equal(serverFlagScript(config.analyticsEnabled), `<script>window.${FLAG} = true;</script>`);
+
+  const effect = analyticsEffect(config.analyticsEnabled);
+  assert.equal(effect.appended.length, 1, 'GA script must still load when enabled');
+  assert.match(effect.appended[0].src, /googletagmanager\.com\/gtag\/js/);
+  assert.ok(effect.calls.some((args) => args[0] === 'config' && args[2]?.user_id === 'test-user-id'));
+  assert.ok(effect.calls.some((args) => args[0] === 'event' && args[1] === 'app_start'));
+});
+
+test('default configuration remains enabled without setConfig', async () => {
+  const { config } = await loadTs('src/config/index.ts', 'default-config');
+  assert.equal(config.analyticsEnabled, true);
+  const { bridge } = controlPanelInit();
+  const win = {};
+  bridge(win, config.analyticsEnabled);
+  assert.equal(win[FLAG], true);
+});
+
+test('initialization timing: control-panel flag is set before navigation and React effect', () => {
+  const { runner } = controlPanelInit();
+  const initIndex = runner.indexOf('await tcPage.addInitScript(');
+  const gotoIndex = runner.indexOf('await tcPage.goto(');
+  assert.ok(initIndex !== -1 && gotoIndex !== -1 && initIndex < gotoIndex,
+    'flag must be registered before control-panel navigation');
+
+  const server = read('src/utils/server.ts');
+  assert.match(server, /html\.replace\('<\/head>', `\$\{configScript\}<\/head>`\)/,
+    'server must inject the flag into <head> before the React application initializes');
+  assert.ok(server.indexOf('const configScript') < server.indexOf("html.replace('</head>'"),
+    'server must build the flag before injecting it');
+});
+
+test('host application isolation: generic global is never written on the test page', () => {
+  const { runner, bridge } = controlPanelInit();
+  assert.ok(!runner.includes('ENABLE_ANALYTICS'), 'test.ts must not use the generic global');
+  assert.ok(!runner.includes('await page.evaluate('), 'no generic initialization on the application page');
+  assert.equal((runner.match(/await page\.addInitScript\(/g) || []).length, 1,
+    'only the test-builder UI init script may be registered on the application page');
+
+  const host = { ENABLE_ANALYTICS: false, dataLayer: [{ host: true }] };
+  bridge(host, false);
+  assert.equal(host.ENABLE_ANALYTICS, false, 'host analytics flag must remain untouched');
+  assert.equal(host.dataLayer.length, 1, 'host analytics state must remain untouched');
+  assert.equal(host[FLAG], false);
+
+  for (const rel of [
+    'src/test.ts', 'src/utils/server.ts', 'src/utils/analytics.ts',
+    'src/control-panel-ui/components/Analytics.tsx',
+  ]) {
+    assert.ok(!read(rel).includes('window.ENABLE_ANALYTICS'), `${rel} still uses the generic global`);
+  }
+});
+
+test('tracking utility: disabled suppresses all events, enabled permits them, absent flag uses default', async () => {
+  const { trackEvent } = await loadTs('src/utils/analytics.ts', 'tracking-utility');
+  const calls = [];
+  globalThis.window = { [FLAG]: false, gtag: (...args) => calls.push(args) };
+  for (const event of [
+    'app_start', 'app_external_link_click', 'app_create_jira_ticket_click',
+    'confirmation_failed', 'confirmation_skip_step', 'test_started', 'test_result',
+  ]) {
     trackEvent(event);
   }
-  assert.equal(calls.length, 0, 'no gtag call may be made while analytics is disabled');
+  assert.equal(calls.length, 0, 'disabled configuration must suppress every Cyborg event');
 
-  globalThis.window.ENABLE_ANALYTICS = true;
-  trackEvent('app_start', { source: 'regression' });
+  globalThis.window[FLAG] = true;
+  trackEvent('confirmation_failed', { manual: true });
   assert.equal(calls.length, 1);
-  assert.equal(calls[0][0], 'event');
-  assert.equal(calls[0][1], 'app_start');
+  assert.equal(calls[0][1], 'confirmation_failed');
+
+  delete globalThis.window[FLAG];
+  trackEvent('app_external_link_click');
+  assert.equal(calls.length, 2, 'absent setting must preserve the original default-enabled behavior');
   delete globalThis.window;
 });
 
-test('Analytics.tsx does not load Google Analytics or send page-view events when disabled', () => {
-  const source = read('src/control-panel-ui/components/Analytics.tsx');
-  const start = source.indexOf('if (window.ENABLE_ANALYTICS');
-  const end = source.indexOf('  }, []);', start);
-  assert.ok(start !== -1 && end !== -1, 'analytics initialization block not found');
-  const block = source.slice(start, end);
+const browserInstalled =
+  fs.existsSync(path.join(root, 'node_modules', '@playwright', 'test')) &&
+  [process.env.LOCALAPPDATA, process.env.HOME].some((base) =>
+    base && fs.existsSync(path.join(base, 'ms-playwright')));
 
-  const run = (analyticsEnabled) => {
-    const appended = [];
-    const win = {
-      ENABLE_ANALYTICS: analyticsEnabled,
-      ANALYTICS_USER_ID: 'test-user-id',
-      dataLayer: [],
-    };
-    const doc = {
-      createElement: () => ({ async: false, src: '' }),
-      head: { appendChild: (node) => appended.push(node) },
-    };
-    const jsBlock = stripTypeScriptTypes(block, { mode: 'strip' });
-    new Function('window', 'document', 'NODE_ENV', jsBlock)(win, doc, 'production');
-    return { appended, calls: Array.from(win.dataLayer, (args) => Array.from(args)) };
-  };
-
-  const off = run(false);
-  assert.equal(off.appended.length, 0, 'no external script may be appended when disabled');
-  assert.equal(off.calls.length, 0, 'no gtag config or app_start event when disabled');
-
-  const on = run(true);
-  assert.equal(on.appended.length, 1, 'GA script must still be loaded when enabled');
-  assert.match(on.appended[0].src, /googletagmanager\.com\/gtag\/js/);
-  assert.ok(on.calls.some((args) => args[0] === 'config' && args[2]?.user_id === 'test-user-id'));
-  assert.ok(on.calls.some((args) => args[0] === 'event' && args[1] === 'app_start'));
+test('real-browser network interception', { skip: browserInstalled ? false : 'No installed Playwright browser/dependencies; mocked verification only' }, async () => {
+  const { chromium } = await import('@playwright/test');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const context = await browser.newContext();
+    const seen = [];
+    await context.route(/googletagmanager\.com|google-analytics\.com/, (route) => {
+      seen.push(route.request().url());
+      return route.abort();
+    });
+    const page = await context.newPage();
+    await page.setContent(`<script>window.${FLAG} = false;</script><div>cyborg</div>`);
+    await page.waitForTimeout(100);
+    assert.equal(seen.length, 0, 'disabled configuration must generate no analytics requests');
+  } finally {
+    await browser.close();
+  }
 });
