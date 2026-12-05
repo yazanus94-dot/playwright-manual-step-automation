@@ -23,6 +23,7 @@ async function isPlaywrightAvailable() {
 const playwrightAvailable = await isPlaywrightAvailable();
 const controlPanelBuilt =
   fs.existsSync(path.join(root, 'control-panel-build', 'index.html'));
+const realBrowserUnavailable = !playwrightAvailable || !controlPanelBuilt;
 
 process.env.NODE_ENV = 'production';
 
@@ -193,24 +194,96 @@ test('tracking utility: disabled suppresses all events, enabled permits them, ab
   delete globalThis.window;
 });
 
-test('real-browser network interception', playwrightAvailable && controlPanelBuilt ? {} : { skip: 'Playwright package or control-panel-build output not available; real-browser verification not performed' }, async () => {
+const realBrowserOptions = realBrowserUnavailable
+  ? process.env.CI
+    ? {}
+    : { skip: 'Playwright package or control-panel-build output not available; real-browser verification not performed' }
+  : {};
+
+test('real-browser network interception', realBrowserOptions, async () => {
+  assert.ok(playwrightAvailable, 'Playwright must be available for real-browser verification');
+  assert.ok(controlPanelBuilt, 'control-panel-build/index.html must exist for real-browser verification');
+
   const { chromium } = await import('@playwright/test');
+  const builtHtml = fs.readFileSync(path.join(root, 'control-panel-build', 'index.html'), 'utf8');
+  const analyticsHost = /(^|\.)(googletagmanager\.com|google-analytics\.com)$/i;
+  const assetHost = /(^|\.)(fonts\.googleapis\.com|fonts\.gstatic\.com)$/i;
+  const unexpectedHosts = (urls) =>
+    urls.filter((url) => {
+      const host = new URL(url).hostname;
+      return !analyticsHost.test(host) && !assetHost.test(host);
+    });
   const browser = await chromium.launch({ headless: true });
-  try {
+
+  const runPage = async (flagScript, { hostGlobals = false } = {}) => {
     const context = await browser.newContext();
-    const seen = [];
+    const analyticsRequests = [];
+    const externalRequests = [];
     await context.route(/googletagmanager\.com|google-analytics\.com/, (route) => {
-      seen.push(route.request().url());
+      analyticsRequests.push(route.request().url());
       return route.abort();
     });
+
     const page = await context.newPage();
-    const builtHtml = fs.readFileSync(path.join(root, 'control-panel-build', 'index.html'), 'utf8');
-    const injectedHtml = builtHtml.replace('</head>', `<script>window.${FLAG} = false;</script></head>`);
+    page.on('request', (request) => {
+      if (/^https?:/i.test(request.url())) externalRequests.push(request.url());
+    });
+
+    await page.goto('about:blank');
+    await page.evaluate(({ withHostGlobals }) => {
+      window.ANALYTICS_USER_ID = 'test-user-id';
+      if (withHostGlobals) {
+        window.ENABLE_ANALYTICS = 'host-value';
+        window.dataLayer = [{ host: true }];
+      }
+    }, { withHostGlobals: hostGlobals });
+
+    const injectedHtml = builtHtml.replace('</head>', `${flagScript}</head>`);
     await page.setContent(injectedHtml);
     await page.waitForTimeout(1500);
-    assert.equal(seen.length, 0, 'disabled configuration must generate no analytics network requests');
-    const flagValue = await page.evaluate(() => window.__CYBORG_TESTS_ANALYTICS_ENABLED__);
-    assert.equal(flagValue, false, 'React runtime must observe the namespaced disabled flag');
+    const state = await page.evaluate(() => ({
+      flag: window.__CYBORG_TESTS_ANALYTICS_ENABLED__,
+      hostFlag: window.ENABLE_ANALYTICS,
+      dataLayerLength: Array.isArray(window.dataLayer) ? window.dataLayer.length : 0,
+      hostPreserved: Array.isArray(window.dataLayer) && window.dataLayer.some((entry) => entry && entry.host === true),
+      calls: Array.isArray(window.dataLayer) ? window.dataLayer.map((args) => Array.from(args)) : [],
+    }));
+    await context.close();
+    return { ...state, analyticsRequests, externalRequests };
+  };
+
+  try {
+    const disabled = await runPage(`<script>window.${FLAG} = false;</script>`, { hostGlobals: true });
+    assert.equal(disabled.flag, false, 'disabled flag must reach the React runtime');
+    assert.equal(disabled.analyticsRequests.length, 0, 'disabled configuration must generate no analytics requests');
+    assert.deepEqual(unexpectedHosts(disabled.externalRequests), [], 'disabled configuration must leak no unexpected external requests');
+    assert.equal(
+      disabled.externalRequests.filter((url) => analyticsHost.test(new URL(url).hostname)).length,
+      0,
+      'disabled configuration must not contact any analytics host',
+    );
+    assert.equal(disabled.hostFlag, 'host-value', 'host analytics flag must not be overwritten');
+    assert.equal(disabled.dataLayerLength, 1, 'host dataLayer must not be modified');
+    assert.equal(disabled.hostPreserved, true, 'host analytics state must remain untouched');
+
+    const enabled = await runPage(`<script>window.${FLAG} = true;</script>`);
+    assert.equal(enabled.flag, true, 'enabled flag must reach the React runtime');
+    assert.ok(enabled.analyticsRequests.length > 0, 'enabled configuration must attempt the GA script');
+    assert.ok(
+      enabled.externalRequests.every((url) => analyticsHost.test(new URL(url).hostname) || assetHost.test(new URL(url).hostname)),
+      'only expected analytics and asset hosts may receive requests',
+    );
+    assert.deepEqual(unexpectedHosts(enabled.externalRequests), [], 'enabled configuration must leak no unexpected external requests');
+    assert.ok(enabled.calls.some((args) => args[0] === 'config' && args[2]?.user_id === 'test-user-id'));
+    assert.ok(enabled.calls.some((args) => args[0] === 'event' && args[1] === 'app_start'));
+
+    const { config: defaultConfig } = await loadTs('src/config/index.ts', 'real-browser-default-config');
+    assert.equal(defaultConfig.analyticsEnabled, true, 'default configuration must remain enabled');
+    const defaultPage = await runPage(serverFlagScript(defaultConfig.analyticsEnabled));
+    assert.equal(defaultPage.flag, true, 'default configuration must enable analytics');
+    assert.ok(defaultPage.analyticsRequests.length > 0, 'default configuration must still load GA');
+    assert.ok(defaultPage.calls.some((args) => args[0] === 'event' && args[1] === 'app_start'));
+    assert.deepEqual(unexpectedHosts(defaultPage.externalRequests), [], 'default configuration must leak no unexpected external requests');
   } finally {
     await browser.close();
   }

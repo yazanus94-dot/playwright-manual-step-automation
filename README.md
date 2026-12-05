@@ -86,6 +86,24 @@ config.setConfig({
 });
 ```
 
+### Verification (this fork)
+
+Verified on Node.js 22.23.5 with `npm ci` and the repository's lockfile:
+
+```text
+npm ci: passed (prepare hook ran all three production builds)
+npm run build:controlPanel: passed
+npm run build:lib: passed
+npm run build:testBuilder: passed
+node --test tests/*.test.mjs: 7 passed, 0 failed, 0 skipped
+```
+
+The real-browser test uses Playwright Chromium and a production control-panel
+build. It proves that opt-out blocks analytics requests, enabled and default
+configuration still load Google Analytics, host analytics globals are not
+overwritten, and no unexpected external requests leak. GitHub Actions enforces
+the same Node 22 runtime and fails if any test is skipped or fails.
+
 ## 🤝 Contributing
 
 We welcome contributions! If you'd like to report a bug, request a feature, or submit a pull request, check out our [contributing guidelines](./CONTRIBUTING.md).
