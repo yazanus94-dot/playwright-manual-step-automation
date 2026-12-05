@@ -40,7 +40,7 @@ export async function startServer(port: number): Promise<ChildProcess> {
 
         if (ext === '.html') {
           const html = data.toString();
-          const configScript = `<script>window.ENABLE_ANALYTICS = ${config.analyticsEnabled};</script>`;
+          const configScript = `<script>window.__CYBORG_TESTS_ANALYTICS_ENABLED__ = ${config.analyticsEnabled};</script>`;
           const modifiedHtml = html.replace('</head>', `${configScript}</head>`);
           res.writeHead(200, { 'Content-Type': contentType });
           res.end(modifiedHtml);

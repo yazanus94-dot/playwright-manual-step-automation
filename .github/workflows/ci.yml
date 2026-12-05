@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Verify Node 22
+        run: |
+          node --version
+          npm --version
+          node -e "if (process.versions.node.split('.')[0] !== '22') { console.error('Node 22 is required'); process.exit(1); }"
+
+      - name: Install from lockfile
+        run: npm ci
+
+      - name: Production build — control panel
+        run: npm run build:controlPanel
+
+      - name: Production build — library
+        run: npm run build:lib
+
+      - name: Production build — test builder
+        run: npm run build:testBuilder
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Test with TAP report
+        run: |
+          set -o pipefail
+          node --test --test-reporter=tap tests/*.test.mjs 2>&1 | tee test-results.tap
+
+      - name: Fail on skipped or failed tests
+        run: |
+          node -e 'const fs=require("fs");const t=fs.readFileSync("test-results.tap","utf8");const skipped=t.match(/^# skipped (\d+)$/m);const failed=t.match(/^# fail (\d+)$/m);if(!skipped||!failed){console.error("TAP summary missing");process.exit(1);}if(Number(skipped[1])!==0){console.error("Unexpected skipped tests: "+skipped[1]);process.exit(1);}if(Number(failed[1])!==0){console.error("Failed tests: "+failed[1]);process.exit(1);}console.log("All tests executed; none skipped.");'
+
+      - name: Upload browser diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-diagnostics
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            test-results.tap
+            test-results/
+            playwright-report/

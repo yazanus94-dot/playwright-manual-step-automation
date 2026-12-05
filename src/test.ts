@@ -91,25 +91,12 @@ const test = pwTest.extend<{
 
         await tcPage.addInitScript(
           (analyticsEnabled: boolean) => {
-            (window as any).ENABLE_ANALYTICS = analyticsEnabled;
-          },
-          config.analyticsEnabled,
-        );
-
-        await page.evaluate(
-          (analyticsEnabled: boolean) => {
-            (window as any).ENABLE_ANALYTICS = analyticsEnabled;
+            (window as any).__CYBORG_TESTS_ANALYTICS_ENABLED__ = analyticsEnabled;
           },
           config.analyticsEnabled,
         );
 
         const { script, styles } = await getFile();
-        await page.addInitScript(
-          (analyticsEnabled: boolean) => {
-            (window as any).ENABLE_ANALYTICS = analyticsEnabled;
-          },
-          config.analyticsEnabled,
-        );
         await page.addInitScript(
           ({ script: scriptContent, styles: stylesContent }) => {
             document.addEventListener("DOMContentLoaded", () => {
